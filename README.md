@@ -1,6 +1,6 @@
 # Parcel Scanner Simulator
 
-Event-driven parcel scan pipeline built for fun with **Kotlin**, **Java**, **Scala**, and **Apache Kafka 4.4.0**. It models synthetic handheld barcode scans, catches accidental double-trigger pulls, and aggregates live parcel status counts across three JVM services in a single Gradle multi-project workspace.
+An Event-driven parcel scan pipeline built for fun with **Kotlin**, **Java**, **Scala**, and **Apache Kafka 4.4.0**. It models synthetic handheld barcode scans, catches accidental double-trigger pulls, and aggregates live parcel status counts across three JVM services in a single Gradle multi-project workspace.
 
 > All tracking numbers, scan IDs, and facility codes (`HUB-AUS-01`, `STA-SAT-04`) are 100% synthetic.
 
@@ -72,10 +72,10 @@ Start the two downstream consumers before firing the scanner burst (`state-engin
 ./gradlew :scanner-sim-kt:run --console=plain
 ```
 
-## Completed Protocol Experiments
+## Completed Protocol:
 - State rules, timestamp replay, hub and route checks, and Scala alert counts.
 - Dynamic manifests, multi-piece shelf closeout, append-only replay, acks, and field faults.
 
-## Planned Protocol Experiments
+## Planned Protocol:
 - Add trailer ID checks before departure.
 - Filter rapid rescans with fresh IDs and test compact binary batches.
