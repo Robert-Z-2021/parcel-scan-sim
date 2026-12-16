@@ -1,145 +1,160 @@
-import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.ConsumerRecords;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
-import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.serialization.StringDeserializer;
-import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.clients.consumer.*;
+import org.apache.kafka.clients.producer.*;
+import org.apache.kafka.common.serialization.*;
+import java.io.IOException;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.regex.*;
 
-import java.time.Duration;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Properties;
-import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
+// Single-terminal state engine validating scans, logging accepted state, and replying with acks.
 public class StateEngineMain {
-    private static final Pattern SCAN_ID = Pattern.compile("\"scanId\":\"([^\"]+)\"");
-    private static final Pattern STATUS = Pattern.compile("\"status\":\"([^\"]+)\"");
-    private static final Pattern FACILITY = Pattern.compile("\"facility\":\"([^\"]+)\"");
-    private static final Pattern EVENT_TIME = Pattern.compile("\"eventTime\":\"([^\"]+)\"");
-
-    private static final Map<String, Set<String>> ALLOWED_NEXT = Map.of(
-        "NONE", Set.of("PICKED_UP"),
-        "PICKED_UP", Set.of("ORIGIN_SORT"),
-        "ORIGIN_SORT", Set.of("LINEHAUL_DEPARTED"),
-        "LINEHAUL_DEPARTED", Set.of("OUT_FOR_DELIVERY"),
-        "OUT_FOR_DELIVERY", Set.of("DELIVERED"),
-        "DELIVERED", Set.of()
+    static final Path LOG = Path.of("data", "shift-log.jsonl");
+    static final Pattern SCAN_ID = Pattern.compile("\"scanId\":\"([^\"]+)\"");
+    static final Pattern TRK = Pattern.compile("\"trackingNumber\":\"([^\"]+)\"");
+    static final Pattern SHELF = Pattern.compile("\"shelf\":\"([^\"]+)\"");
+    static final Pattern ST = Pattern.compile("\"status\":\"([^\"]+)\"");
+    static final Pattern HUB = Pattern.compile("\"facility\":\"([^\"]+)\"");
+    static final Pattern RT = Pattern.compile("\"route\":\"([^\"]+)\"");
+    static final Pattern TS = Pattern.compile("\"eventTime\":\"([^\"]+)\"");
+    // Legal parcel lifecycle transitions; DELIVERED is terminal.
+    static final Map<String, Set<String>> NEXT = Map.of(
+        "NONE", Set.of("PICKED_UP"), "PICKED_UP", Set.of("ORIGIN_SORT"),
+        "ORIGIN_SORT", Set.of("LINEHAUL_DEPARTED"), "LINEHAUL_DEPARTED", Set.of("OUT_FOR_DELIVERY"),
+        "OUT_FOR_DELIVERY", Set.of("DELIVERED"), "DELIVERED", Set.of()
     );
+    record Entry(String shelf, String hub, String rt) {}
+    record Scan(String id, String shelf, String st, String hub, String rt, Instant ts) {}
 
-    private static final Map<String, Map<String, String>> EXPECTED_FACILITY = Map.of(
-        "TRK-90005", Map.of(
-            "PICKED_UP", "HUB-AUS-01",
-            "ORIGIN_SORT", "HUB-AUS-01"
-        )
-    );
-
-    private record TimedScan(String scanId, String status, String facility, Instant eventTime) {}
-
-    private static String extract(Pattern pattern, String json) {
-        Matcher m = pattern.matcher(json);
+    static String get(Pattern p, String j) {
+        var m = p.matcher(j);
         return m.find() ? m.group(1) : "UNKNOWN";
     }
-
-    private static boolean isValidTimeline(List<TimedScan> timeline) {
-        String state = "NONE";
-        for (TimedScan scan : timeline) {
-            if (!ALLOWED_NEXT.getOrDefault(state, Set.of()).contains(scan.status())) {
-                return false;
-            }
-            state = scan.status();
+    static boolean valid(List<Scan> list) {
+        String st = "NONE";
+        for (Scan s : list) {
+            if (!NEXT.getOrDefault(st, Set.of()).contains(s.st())) return false;
+            st = s.st();
         }
         return true;
     }
+    static boolean done(List<Scan> l) { return !l.isEmpty() && "DELIVERED".equals(l.get(l.size() - 1).st()); }
+    static void emit(KafkaProducer<String, String> p, String topic, String trk, String shelf, String id, String k, String v) {
+        p.send(new ProducerRecord<>(topic, trk, "{\"scanId\":\"%s\",\"trackingNumber\":\"%s\",\"shelf\":\"%s\",\"%s\":\"%s\"}".formatted(id, trk, shelf, k, v)));
+    }
+    static void save(String trk, Scan s) throws IOException {
+        Files.createDirectories(LOG.getParent());
+        var line = "{\"scanId\":\"%s\",\"trackingNumber\":\"%s\",\"shelf\":\"%s\",\"status\":\"%s\",\"facility\":\"%s\",\"route\":\"%s\",\"eventTime\":\"%s\"}\n"
+            .formatted(s.id(), trk, s.shelf(), s.st(), s.hub(), s.rt(), s.ts());
+        Files.writeString(LOG, line, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+    // Replay persisted manifest and scan records on startup so restarts keep delivered stops.
+    static int replay(Set<String> seen, Map<String, Entry> man, Map<String, List<Scan>> tl) throws IOException {
+        if (!Files.exists(LOG)) return 0;
+        int n = 0;
+        for (String line : Files.readAllLines(LOG)) {
+            if (line.isBlank()) continue;
+            String id = get(SCAN_ID, line), trk = get(TRK, line), sh = get(SHELF, line), st = get(ST, line), hub = get(HUB, line), rt = get(RT, line);
+            if (!seen.add(id)) continue;
+            if ("MANIFESTED".equals(st)) man.put(trk, new Entry(sh, hub, rt));
+            else tl.computeIfAbsent(trk, k -> new ArrayList<>()).add(new Scan(id, sh, st, hub, rt, Instant.parse(get(TS, line))));
+            n++;
+        }
+        tl.values().forEach(l -> l.sort(Comparator.comparing(Scan::ts)));
+        return n;
+    }
+    public static void main(String[] args) throws IOException {
+        var cp = new Properties();
+        cp.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+        cp.put(ConsumerConfig.GROUP_ID_CONFIG, "state-engine-v1");
+        cp.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "latest");
+        cp.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        cp.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        var pp = new Properties();
+        pp.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+        pp.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        pp.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
 
-    public static void main(String[] args) {
-        Properties cProps = new Properties();
-        cProps.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
-        cProps.put(ConsumerConfig.GROUP_ID_CONFIG, "state-engine-v1");
-        cProps.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "latest");
-        cProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
-        cProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        Set<String> seen = new HashSet<>();
+        Map<String, Entry> man = new LinkedHashMap<>();
+        Map<String, List<Scan>> tl = new HashMap<>(), pend = new HashMap<>();
+        System.out.println("[JAVA ENGINE] replayed " + replay(seen, man, tl) + " records (" + man.size() + " manifested)");
 
-        Properties pProps = new Properties();
-        pProps.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
-        pProps.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
-        pProps.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
-
-        Set<String> seenIds = new HashSet<>();
-        Map<String, List<TimedScan>> timelines = new HashMap<>();
-        Map<String, List<TimedScan>> pendingGap = new HashMap<>();
-
-        try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(cProps);
-             KafkaProducer<String, String> producer = new KafkaProducer<>(pProps)) {
-            consumer.subscribe(List.of("parcel.scans.raw"));
-            System.out.println("[JAVA ENGINE] listening (dedup + state + eventTime + misload)...");
-
+        try (var c = new KafkaConsumer<String, String>(cp); var p = new KafkaProducer<String, String>(pp)) {
+            c.subscribe(List.of("parcel.scans.raw"));
+            System.out.println("[JAVA ENGINE] v1.0 dynamic shift sync ready...");
             while (true) {
-                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(250));
-                for (ConsumerRecord<String, String> record : records) {
-                    String tracking = record.key();
-                    String scanId = extract(SCAN_ID, record.value());
-                    if (!seenIds.add(scanId)) {
-                        System.out.println("[JAVA ENGINE] dropped duplicate trigger: " + scanId);
+                for (var r : c.poll(Duration.ofMillis(200))) {
+                    String j = r.value(), trk = r.key(), id = get(SCAN_ID, j), sh = get(SHELF, j), st = get(ST, j), hub = get(HUB, j), rt = get(RT, j);
+                    Instant ts = Instant.parse(get(TS, j));
+                    // Ignore repeated scanId pulls from trigger bounces or reboot retries.
+                    if (!seen.add(id)) { emit(p, "parcel.scan.acks", trk, sh, id, "ack", "DUPLICATE_IGNORED"); continue; }
+                    // Register boxes assigned to today's shift before route scans arrive.
+                    if ("MANIFESTED".equals(st)) {
+                        man.put(trk, new Entry(sh, hub, rt));
+                        save(trk, new Scan(id, sh, st, hub, rt, ts));
+                        emit(p, "parcel.scan.acks", trk, sh, id, "ack", "MANIFEST_ACK");
                         continue;
                     }
-
-                    String status = extract(STATUS, record.value());
-                    String facility = extract(FACILITY, record.value());
-                    Instant eventTime = Instant.parse(extract(EVENT_TIME, record.value()));
-
-                    String expected = EXPECTED_FACILITY.getOrDefault(tracking, Map.of()).get(status);
-                    if (expected != null && !expected.equals(facility)) {
-                        String alert = "{\"scanId\":\"" + scanId
-                            + "\",\"trackingNumber\":\"" + tracking
-                            + "\",\"status\":\"" + status
-                            + "\",\"expectedFacility\":\"" + expected
-                            + "\",\"actualFacility\":\"" + facility
-                            + "\",\"reason\":\"MISLOAD_FACILITY\"}";
-                        producer.send(new ProducerRecord<>("parcel.exceptions", tracking, alert));
-                        System.out.println("[JAVA ENGINE] MISLOAD " + tracking + " at " + facility + " (expected " + expected + ")");
-                        continue;
-                    }
-
-                    TimedScan incoming = new TimedScan(scanId, status, facility, eventTime);
-                    List<TimedScan> candidate = new ArrayList<>(timelines.getOrDefault(tracking, List.of()));
-                    candidate.addAll(pendingGap.getOrDefault(tracking, List.of()));
-                    candidate.add(incoming);
-                    candidate.sort(Comparator.comparing(TimedScan::eventTime));
-
-                    if (isValidTimeline(candidate)) {
-                        Set<String> accepted = new HashSet<>();
-                        for (TimedScan s : timelines.getOrDefault(tracking, List.of())) {
-                            accepted.add(s.scanId());
+                    // Roll up delivered pieces per shelf to catch open and partial stops.
+                    if ("CLOSE_SHIFT".equals(st)) {
+                        Map<String, int[]> byShelf = new LinkedHashMap<>();
+                        for (var e : man.entrySet()) {
+                            if (!rt.equals(e.getValue().rt())) continue;
+                            int[] t = byShelf.computeIfAbsent(e.getValue().shelf(), k -> new int[2]);
+                            t[0]++;
+                            if (done(tl.getOrDefault(e.getKey(), List.of()))) t[1]++;
+                            else emit(p, "parcel.exceptions", e.getKey(), e.getValue().shelf(), id, "reason", "UNCLOSED_STOP");
                         }
-                        timelines.put(tracking, candidate);
-                        pendingGap.remove(tracking);
-
-                        for (TimedScan s : candidate) {
-                            if (accepted.add(s.scanId())) {
-                                producer.send(new ProducerRecord<>("parcel.state.updated", tracking, s.status()));
-                                System.out.println("[JAVA ENGINE] forwarded " + tracking + " -> " + s.status() + " (" + s.scanId() + ")");
+                        int open = 0, part = 0;
+                        for (var se : byShelf.entrySet()) {
+                            if (se.getValue()[1] == 0) open++;
+                            else if (se.getValue()[1] < se.getValue()[0]) {
+                                part++;
+                                emit(p, "parcel.exceptions", "STOP-" + se.getKey(), se.getKey(), id, "reason", "PARTIAL_STOP");
                             }
                         }
-                    } else if ("DELIVERED".equals(status)) {
-                        String reason = "{\"scanId\":\"" + scanId
-                            + "\",\"trackingNumber\":\"" + tracking
-                            + "\",\"attempted\":\"" + status
-                            + "\",\"reason\":\"INVALID_TRANSITION\"}";
-                        producer.send(new ProducerRecord<>("parcel.exceptions", tracking, reason));
-                        System.out.println("[JAVA ENGINE] EXCEPTION " + tracking + ": illegal jump to " + status);
+                        emit(p, "parcel.scan.acks", trk, "ALL", id, "ack", "CLOSED_OPEN_" + open + "_PARTIAL_" + part);
+                        System.out.println("[JAVA ENGINE] CLOSE_SHIFT stops=" + byShelf.size() + " open=" + open + " partial=" + part);
+                        continue;
+                    }
+                    // Reject unreadable barcode pulls before touching parcel state.
+                    if ("UNKNOWN_BARCODE".equals(trk) || "BAD_READ".equals(st)) {
+                        emit(p, "parcel.exceptions", trk, sh, id, "reason", "SCANNER_READ_ERROR");
+                        emit(p, "parcel.scan.acks", trk, sh, id, "ack", "REJECTED_BAD_SCAN");
+                        continue;
+                    }
+                    // Block unmanifested boxes from bypassing hub and route checks.
+                    Entry m = man.get(trk);
+                    if (m == null) { emit(p, "parcel.exceptions", trk, sh, id, "reason", "UNMANIFESTED_PACKAGE"); emit(p, "parcel.scan.acks", trk, sh, id, "ack", "REJECTED_UNMANIFESTED"); continue; }
+                    List<Scan> ex = tl.getOrDefault(trk, List.of());
+                    // Lock completed deliveries against frozen-screen double-taps.
+                    if (done(ex)) { emit(p, "parcel.scan.acks", trk, sh, id, "ack", "REJECTED_ALREADY_DELIVERED"); continue; }
+                    // Catch hub and route misloads before dispatch.
+                    if (("PICKED_UP".equals(st) || "ORIGIN_SORT".equals(st)) && !m.hub().equals(hub)) { emit(p, "parcel.exceptions", trk, sh, id, "reason", "MISLOAD_FACILITY"); emit(p, "parcel.scan.acks", trk, sh, id, "ack", "REJECTED_MISLOAD"); continue; }
+                    if (!m.rt().equals(rt)) { emit(p, "parcel.exceptions", trk, sh, id, "reason", "MISLOAD_ROUTE"); emit(p, "parcel.scan.acks", trk, sh, id, "ack", "REJECTED_MISLOAD"); continue; }
+                    // Merge with buffered dead-zone scans and sort by device eventTime.
+                    Scan in = new Scan(id, sh, st, hub, rt, ts);
+                    List<Scan> cand = new ArrayList<>(ex);
+                    cand.addAll(pend.getOrDefault(trk, List.of()));
+                    cand.add(in);
+                    cand.sort(Comparator.comparing(Scan::ts));
+                    if (valid(cand)) {
+                        Set<String> old = new HashSet<>();
+                        ex.forEach(s -> old.add(s.id()));
+                        tl.put(trk, cand);
+                        pend.remove(trk);
+                        for (Scan s : cand) if (old.add(s.id())) {
+                            save(trk, s);
+                            p.send(new ProducerRecord<>("parcel.state.updated", trk, s.st()));
+                            emit(p, "parcel.scan.acks", trk, s.shelf(), s.id(), "ack", "ACCEPTED");
+                        }
+                    } else if ("DELIVERED".equals(st)) {
+                        emit(p, "parcel.exceptions", trk, sh, id, "reason", "INVALID_TRANSITION");
+                        emit(p, "parcel.scan.acks", trk, sh, id, "ack", "REJECTED_INVALID_JUMP");
                     } else {
-                        pendingGap.computeIfAbsent(tracking, k -> new ArrayList<>()).add(incoming);
-                        System.out.println("[JAVA ENGINE] buffered out-of-order scan " + scanId + " (" + tracking + " -> " + status + ")");
+                        pend.computeIfAbsent(trk, k -> new ArrayList<>()).add(in);
+                        emit(p, "parcel.scan.acks", trk, sh, id, "ack", "BUFFERED_OUT_OF_ORDER");
                     }
                 }
             }
