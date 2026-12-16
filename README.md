@@ -1,4 +1,4 @@
-# parcel-scan-sim
+# Parcel Scanner Simulator
 
 Event-driven parcel scan pipeline built for fun with **Kotlin**, **Java**, **Scala**, and **Apache Kafka 4.4.0**. It models synthetic handheld barcode scans, catches accidental double-trigger pulls, and aggregates live parcel status counts across three JVM services in a single Gradle multi-project workspace.
 
@@ -38,13 +38,13 @@ stream-metrics-scala (Scala + Kafka Streams)                ▼
 export KAFKA_HEAP_OPTS="-Xmx512M -Xms512M"
 
 bin/kafka-storage.sh format --standalone \
-  -t "$(bin/kafka-storage.sh random-uuid)" \
+  -t "\$(bin/kafka-storage.sh random-uuid)" \
   -c config/server.properties
 
 bin/kafka-server-start.sh config/server.properties
 ```
 
-Create the two topics once:
+Create the topics once:
 
 ```zsh
 bin/kafka-topics.sh --bootstrap-server localhost:9092 \
@@ -52,6 +52,9 @@ bin/kafka-topics.sh --bootstrap-server localhost:9092 \
 
 bin/kafka-topics.sh --bootstrap-server localhost:9092 \
   --create --topic parcel.state.updated --partitions 3 --replication-factor 1
+
+bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+  --create --topic parcel.exceptions --partitions 3 --replication-factor 1
 ```
 
 ### 2. Run the Three JVM Services (Tabs 2–4)
@@ -69,8 +72,15 @@ Start the two downstream consumers before firing the scanner burst (`state-engin
 ./gradlew :scanner-sim-kt:run --console=plain
 ```
 
+## Completed Protocol Experiments
+
+- Enforce valid parcel state transitions and route impossible jumps (`TRK-90003`) to `parcel.exceptions` as `INVALID_TRANSITION`
+- Handle delayed offline trailer flushes (`TRK-90004`) ordered by `eventTime` instead of arrival time
+- Detect facility misloads (`TRK-90005` scanned at `HUB-DFW-02` instead of `HUB-AUS-01`) and route them to `parcel.exceptions` as `MISLOAD_FACILITY`
+
 ## Planned Protocol Experiments
 
-- Enforce valid parcel state transitions and route impossible jumps to `parcel.exceptions`
-- Handle delayed offline trailer flushes ordered by `eventTime` instead of arrival time
-- Detect facility and trailer misloads before linehaul departure
+- Consume `parcel.exceptions` in `stream-metrics-scala` to count `INVALID_TRANSITION` and `MISLOAD_FACILITY` alerts alongside live status totals
+- Validate both facility code and assigned trailer ID before `LINEHAUL_DEPARTED`
+- Catch rapid double-trigger rescans that generate distinct `scanId` values within a short millisecond window
+- Replace in-memory state maps with persistent state stores and compare JSON against compact Avro or Protobuf micro-batches
