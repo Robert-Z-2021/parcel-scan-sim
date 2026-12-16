@@ -73,14 +73,9 @@ Start the two downstream consumers before firing the scanner burst (`state-engin
 ```
 
 ## Completed Protocol Experiments
-
-- Enforce valid parcel state transitions and route impossible jumps (`TRK-90003`) to `parcel.exceptions` as `INVALID_TRANSITION`
-- Handle delayed offline trailer flushes (`TRK-90004`) ordered by `eventTime` instead of arrival time
-- Detect facility misloads (`TRK-90005` scanned at `HUB-DFW-02` instead of `HUB-AUS-01`) and route them to `parcel.exceptions` as `MISLOAD_FACILITY`
+- State rules, timestamp replay, hub and route checks, and Scala alert counts.
+- Dynamic manifests, multi-piece shelf closeout, append-only replay, acks, and field faults.
 
 ## Planned Protocol Experiments
-
-- Consume `parcel.exceptions` in `stream-metrics-scala` to count `INVALID_TRANSITION` and `MISLOAD_FACILITY` alerts alongside live status totals
-- Validate both facility code and assigned trailer ID before `LINEHAUL_DEPARTED`
-- Catch rapid double-trigger rescans that generate distinct `scanId` values within a short millisecond window
-- Replace in-memory state maps with persistent state stores and compare JSON against compact Avro or Protobuf micro-batches
+- Add trailer ID checks before departure.
+- Filter rapid rescans with fresh IDs and test compact binary batches.
