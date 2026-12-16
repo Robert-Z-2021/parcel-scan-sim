@@ -38,7 +38,7 @@ stream-metrics-scala (Scala + Kafka Streams)                ▼
 export KAFKA_HEAP_OPTS="-Xmx512M -Xms512M"
 
 bin/kafka-storage.sh format --standalone \
-  -t "\$(bin/kafka-storage.sh random-uuid)" \
+  -t "$(bin/kafka-storage.sh random-uuid)" \
   -c config/server.properties
 
 bin/kafka-server-start.sh config/server.properties
